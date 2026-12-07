@@ -1,0 +1,2 @@
+silhouette_raw,silhouette_final,ari_raw_vs_final,n_segments_raw,n_segments_final,med_seg_len_raw,med_seg_len_final,min_class_size,max_class_size
+0.1877,0.2557,0.6925,1999,366,13,115,3659,42941
