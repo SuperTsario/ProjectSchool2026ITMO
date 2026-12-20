@@ -1,11 +1,3 @@
-"""
-validate_holdout.py v2 — исправленная версия.
-
-Изменения:
-  - Набираем >= 65000 точек (а не 53k).
-  - Пропорционально из всех 4 gap_id (а не из 3).
-  - Наращиваем окно блока, если gap короткий.
-"""
 import time
 import numpy as np
 import pandas as pd
