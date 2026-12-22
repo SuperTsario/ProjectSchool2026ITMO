@@ -65,9 +65,8 @@
 
 Python 3.12. Установить зависимости и запустить из корня репозитория:
 
-```bash
+```
 python -m pip install -r requirements.txt
-python -m unittest -v
 python eda.py
 python solution.py hakhathon_data.csv results/submission.csv
 python validate_stab.py
