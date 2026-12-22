@@ -1,359 +1,254 @@
+"""Сегментация без разметки. Запуск: python solution.py --help."""
+import argparse
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import RobustScaler, QuantileTransformer
 from sklearn.cluster import KMeans
-from hmmlearn.hmm import GaussianHMM
-
-INPUT_PATH = "hakhathon_data.csv"
-OUTPUT_PATH = "submission.csv"
-
-RESAMPLE = "5s"
-MAX_INTERP = 20
-N_CLUSTERS = 9
+from sklearn.metrics import silhouette_score
+from sklearn.preprocessing import QuantileTransformer
+from threadpoolctl import threadpool_limits
 
 NUM_COLS = ["Depth", "HL", "TravelingBlockPosition", "ManifoldPressure",
             "ROP", "InletFlow", "Load", "BitPosition", "WedgePosition", "Turn_rotor"]
-
-DIFF_COLS = ["Depth", "BitPosition", "TravelingBlockPosition", "Load",
-             "ManifoldPressure", "ROP", "InletFlow", "Turn_rotor", "HL"]
-
-ROLL_COLS = ["ROP", "InletFlow", "ManifoldPressure", "Load", "Turn_rotor",
-             "HL", "BitPosition", "TravelingBlockPosition", "Depth"]
-
-ROLL_MINMAX_COLS = ["ROP", "ManifoldPressure"]
-
-WINS_COLS = ["HL", "TravelingBlockPosition", "ManifoldPressure", "ROP",
-             "InletFlow", "Load", "WedgePosition", "Turn_rotor"]
-
-FLAGS = ["rotor_on", "flow_on", "bit_on_bottom", "wedge_open", "rop_high", "pressure_high"]
-
-HMM_COLS = ["raw_ROP", "raw_InletFlow", "raw_ManifoldPressure", "raw_Load",
-            "raw_Turn_rotor", "raw_BitPosition", "raw_Depth", "raw_HL",
-            "raw_TravelingBlockPosition", "raw_WedgePosition"]
-
-KEY_COLS = ["raw_ROP", "raw_InletFlow", "raw_ManifoldPressure",
-            "raw_BitPosition", "raw_Turn_rotor", "raw_Load",
-            "raw_TravelingBlockPosition"]
-
-HIGH_RES_START = pd.Timestamp("2026-05-11 08:11:24")
-HIGH_RES_END = pd.Timestamp("2026-05-11 12:00:00")
-
-REFINE_K = 30
-REFINE_W = 15
-REFINE_MAX_SHIFT = 20
-REFINE_MIN_SEG = 30
-REFINE_MIN_GAIN = 0.05
-
-MERGE_MIN_SEG = 30
+DYNAMIC = ["Depth", "BitPosition", "TravelingBlockPosition", "Load",
+           "ManifoldPressure", "InletFlow", "Turn_rotor", "ROP"]
+ROLL = ["ROP", "InletFlow", "ManifoldPressure", "Load", "Turn_rotor"]
+GAP_SECONDS = 60
+STEP_SECONDS = 5
+N_CLUSTERS = 9
+MERGE_MAX_POINTS = 6  # только короткие вставки A-B-A, до 30 секунд
+VAR_FLOOR = 0.01  # в квантильном пространстве [0, 1]
 
 
 def load_data(path):
     df = pd.read_csv(path, sep=";", encoding="utf-8-sig")
     df["Time"] = pd.to_datetime(df["Time"], format="%d.%m.%Y %H:%M:%S", errors="raise")
-    for c in NUM_COLS:
-        df[c] = pd.to_numeric(df[c], errors="raise")
-    return df.sort_values("Time").reset_index(drop=True)
+    df[NUM_COLS] = df[NUM_COLS].apply(pd.to_numeric, errors="raise")
+    if df.ID.isna().any() or not df.ID.is_unique:
+        raise ValueError("ID должны быть уникальными и непустыми")
+    if df.Time.isna().any() or not np.isfinite(df[NUM_COLS]).all().all():
+        raise ValueError("Во входных данных есть пропуски или бесконечные значения")
+    return df.sort_values(["Time", "ID"]).reset_index(drop=True)
 
 
-def preprocess_and_features(df):
-    dt_sec = df["Time"].diff().dt.total_seconds()
-    df["gap_id"] = (dt_sec > 60).cumsum().fillna(0).astype(int)
+def with_gaps(df):
+    out = df.copy()
+    out["gap_id"] = out.Time.diff().dt.total_seconds().gt(GAP_SECONDS).cumsum()
+    return out
 
+
+def preprocess(df):
+    """Сетка 5 секунд; каждый интервал [t, t+5с) получает одну метку."""
     parts = []
-    for gid, g in df.groupby("gap_id", sort=True):
-        gr = g.set_index("Time")[NUM_COLS].resample(RESAMPLE).mean()
-        gr["gap_id"] = gid
-        parts.append(gr)
-    df5 = pd.concat(parts).reset_index()
-    df5 = df5[["Time", "gap_id"] + NUM_COLS]
-
-    for c in NUM_COLS:
-        df5[c] = df5.groupby("gap_id")[c].transform(
-            lambda x: x.interpolate(method="linear", limit=MAX_INTERP, limit_direction="both"))
-
-    for c in WINS_COLS:
-        lo, hi = df5[c].quantile(0.001), df5[c].quantile(0.999)
-        df5[c] = df5[c].clip(lo, hi)
-
-    feat = df5.copy()
-
-    for c in NUM_COLS:
-        feat[f"raw_{c}"] = feat[c]
-
-    for c in DIFF_COLS:
-        gg = feat.groupby("gap_id")[c]
-        feat[f"d1_{c}"] = gg.diff(1)
-        feat[f"d12_{c}"] = gg.diff(12)
-        feat[f"d60_{c}"] = gg.diff(60)
-
-    for c in ROLL_COLS:
-        for w, tag in [(12, "1m"), (60, "5m")]:
-            gg = feat.groupby("gap_id")[c]
-            feat[f"rmean_{tag}_{c}"] = gg.transform(
-                lambda x: x.rolling(w, min_periods=max(2, w // 2)).mean())
-            feat[f"rstd_{tag}_{c}"] = gg.transform(
-                lambda x: x.rolling(w, min_periods=max(2, w // 2)).std())
-
-    for c in ROLL_MINMAX_COLS:
-        for w, tag in [(12, "1m"), (60, "5m")]:
-            gg = feat.groupby("gap_id")[c]
-            feat[f"rmin_{tag}_{c}"] = gg.transform(
-                lambda x: x.rolling(w, min_periods=max(2, w // 2)).min())
-            feat[f"rmax_{tag}_{c}"] = gg.transform(
-                lambda x: x.rolling(w, min_periods=max(2, w // 2)).max())
-
-    eps = 1e-6
-    feat["ratio_ROP_Flow"] = feat["ROP"] / (feat["InletFlow"] + eps)
-    feat["ratio_Load_Depth"] = feat["Load"] / (feat["Depth"] + eps)
-    feat["ratio_Pressure_Flow"] = feat["ManifoldPressure"] / (feat["InletFlow"] + eps)
-    feat["bit_above_bottom"] = feat["BitPosition"] - feat["Depth"]
-
-    feat["rotor_on"] = (feat["Turn_rotor"] > 5).astype(int)
-    feat["flow_on"] = (feat["InletFlow"] > 1).astype(int)
-    feat["bit_on_bottom"] = (feat["BitPosition"] < 100).astype(int)
-    feat["wedge_open"] = (feat["WedgePosition"] > 0.5).astype(int)
-    feat["rop_high"] = (feat["ROP"] > 5).astype(int)
-    feat["pressure_high"] = (feat["ManifoldPressure"] > 5).astype(int)
-
-    def tsc(s):
-        return s.groupby((s != s.shift()).cumsum()).cumcount()
-
-    for f in FLAGS:
-        feat[f"tsc_{f}"] = feat.groupby("gap_id")[f].transform(tsc)
-
-    t0 = feat["Time"].min()
-    feat["time_from_start_h"] = (feat["Time"] - t0).dt.total_seconds() / 3600
-    feat["is_high_res"] = ((feat["Time"] >= HIGH_RES_START)
-                           & (feat["Time"] <= HIGH_RES_END)).astype(int)
-
-    for gid in sorted(feat["gap_id"].unique()):
-        feat[f"gap_{gid}"] = (feat["gap_id"] == gid).astype(int)
-
-    META_SCALE = (["Time", "gap_id", "is_high_res"]
-                  + [f"gap_{g}" for g in feat["gap_id"].unique()]
-                  + FLAGS)
-    scale_cols = [c for c in feat.columns
-                  if c not in META_SCALE
-                  and feat[c].dtype in ("float64", "float32", "int64", "int32")
-                  and feat[c].nunique() > 2]
-    feat[scale_cols] = feat[scale_cols].astype("float32")
-    feat[scale_cols] = RobustScaler().fit_transform(feat[scale_cols]).astype("float32")
-    feat = feat.replace([np.inf, -np.inf], np.nan)
-
-    return feat
+    for gid, g in with_gaps(df).groupby("gap_id", sort=True):
+        grid = g.set_index("Time")[NUM_COLS].resample("5s").mean()
+        # Разрывы >60 с уже отделены; заполняем только внутренние пустые корзины.
+        grid = grid.interpolate(method="linear", limit_area="inside")
+        if grid.isna().any().any():
+            raise ValueError("Не удалось заполнить внутренние пропуски")
+        grid["gap_id"] = gid
+        parts.append(grid.reset_index())
+    return pd.concat(parts, ignore_index=True)
 
 
-def get_cols_cont(feat):
-    META = ["Time", "gap_id"] + [c for c in feat.columns if c.startswith("gap_")]
-    TIME_COLS = (["time_from_start_h", "is_high_res"]
-                 + [c for c in feat.columns if c.startswith("gap_")]
-                 + [c for c in feat.columns if c.startswith("tsc_")])
-    return [c for c in feat.columns if c not in META + TIME_COLS + FLAGS]
+def features(grid):
+    """Признаки строятся только внутри участка, без календарных идентификаторов."""
+    signals = grid[NUM_COLS].copy()
+    # Ограничиваем крайние хвосты, не объявляя экстремумы ошибками датчиков.
+    signals = signals.clip(signals.quantile(.001), signals.quantile(.999), axis=1)
+    columns = {c: signals[c] for c in NUM_COLS}
+    for c in DYNAMIC:
+        g = signals[c].groupby(grid.gap_id)
+        for lag in (1, 12):
+            # В начале участка доступного прошлого нет: нулевая разность.
+            columns[f"d{lag}_{c}"] = g.diff(lag).fillna(0)
+    for c in ROLL:
+        g = signals[c].groupby(grid.gap_id)
+        for w in (12, 60):
+            columns[f"mean{w}_{c}"] = g.transform(lambda x: x.rolling(w, min_periods=1).mean())
+            columns[f"std{w}_{c}"] = g.transform(lambda x: x.rolling(w, min_periods=1).std(ddof=0))
+    return pd.DataFrame(columns, dtype=np.float32)
 
 
-def cluster(feat, cols_cont):
-    X = feat[cols_cont].fillna(0).values.astype(np.float32)
-    qt = QuantileTransformer(output_distribution="uniform", n_quantiles=1000,
-                             subsample=min(100000, len(X)), random_state=42)
-    X_qt = qt.fit_transform(X).astype(np.float32)
-    km = KMeans(n_clusters=N_CLUSTERS, random_state=42, n_init=20, max_iter=500)
-    return km.fit_predict(X_qt)
+def slices(gaps):
+    edges = np.r_[0, np.flatnonzero(gaps[1:] != gaps[:-1]) + 1, len(gaps)]
+    return [slice(int(a), int(b)) for a, b in zip(edges[:-1], edges[1:])]
 
 
-def hmm_smooth(feat, gap_ids, raw_labels):
-    X_hmm = feat[HMM_COLS].fillna(0).values.astype(np.float64)
+def runs(labels):
+    edges = np.r_[0, np.flatnonzero(labels[1:] != labels[:-1]) + 1, len(labels)]
+    return [(int(a), int(b), int(labels[a])) for a, b in zip(edges[:-1], edges[1:])]
 
-    trans = np.zeros((N_CLUSTERS, N_CLUSTERS))
-    for gid in np.unique(gap_ids):
-        mask = gap_ids == gid
-        lab_g = raw_labels[mask]
-        for i, j in zip(lab_g[:-1], lab_g[1:]):
-            trans[i, j] += 1
-    trans = trans + 1e-3
-    trans = trans / trans.sum(axis=1, keepdims=True)
 
-    model = GaussianHMM(n_components=N_CLUSTERS, covariance_type="diag",
-                        n_iter=20, tol=1e-3, random_state=42,
-                        init_params="mc", params="mc")
-    model.startprob_ = np.bincount(raw_labels, minlength=N_CLUSTERS) / len(raw_labels)
-    model.transmat_ = trans
+def viterbi(log_emission, log_start, log_trans):
+    """Наиболее вероятный путь для фиксированных параметров HMM."""
+    n, k = log_emission.shape
+    back = np.empty((n, k), dtype=np.int16)
+    score = log_start + log_emission[0]
+    idx = np.arange(k)
+    for t in range(1, n):
+        cand = score[:, None] + log_trans
+        back[t] = cand.argmax(axis=0)
+        score = cand[back[t], idx] + log_emission[t]
+    path = np.empty(n, dtype=np.int32)
+    path[-1] = score.argmax()
+    for t in range(n - 1, 0, -1):
+        path[t - 1] = back[t, path[t]]
+    return path
 
-    means = np.zeros((N_CLUSTERS, X_hmm.shape[1]))
-    covars = np.zeros((N_CLUSTERS, X_hmm.shape[1]))
+
+def hmm_smooth(x, gaps, labels):
+    """Оценка параметров по KMeans, затем Витерби. EM-обучения здесь нет."""
+    trans = np.full((N_CLUSTERS, N_CLUSTERS), .001)
+    start = np.full(N_CLUSTERS, .001)
+    for sl in slices(gaps):
+        lab = labels[sl]
+        start[lab[0]] += 1
+        np.add.at(trans, (lab[:-1], lab[1:]), 1)
+    log_trans = np.log(trans / trans.sum(axis=1, keepdims=True))
+    log_start = np.log(start / start.sum())
+    log_emit = np.empty((len(x), N_CLUSTERS))
     for k in range(N_CLUSTERS):
-        mask = raw_labels == k
-        if mask.sum() > 1:
-            means[k] = X_hmm[mask].mean(axis=0)
-            covars[k] = X_hmm[mask].var(axis=0) + 1e-3
-        elif mask.sum() == 1:
-            means[k] = X_hmm[mask][0]
-            covars[k] = np.ones(X_hmm.shape[1])
-        else:
-            covars[k] = np.ones(X_hmm.shape[1])
-    model.means_ = means
-    model.covars_ = covars
-
-    smoothed = raw_labels.copy()
-    for gid in np.unique(gap_ids):
-        mask = gap_ids == gid
-        _, states = model.decode(X_hmm[mask], algorithm="viterbi")
-        smoothed[mask] = states
-    return smoothed
+        members = x[labels == k].astype(np.float64)
+        if not len(members):
+            raise ValueError("KMeans не выделил девять непустых классов")
+        mu = members.mean(axis=0)
+        var = np.maximum(members.var(axis=0), VAR_FLOOR)
+        log_emit[:, k] = -.5 * (np.log(2 * np.pi * var) + (x - mu)**2 / var).sum(axis=1)
+    out = labels.copy()
+    for sl in slices(gaps):
+        out[sl] = viterbi(log_emit[sl], log_start, log_trans)
+    return out
 
 
-def merge_short(labels, gap_ids, min_len):
+def merge_short(labels, gaps, max_points=MERGE_MAX_POINTS):
+    """Удаляем только короткую вставку между одинаковыми состояниями A-B-A.
+    Не смешиваем участки и не назначаем произвольно левого соседа.
+    """
     result = labels.copy()
-    for gid in np.unique(gap_ids):
-        mask = gap_ids == gid
-        lab = result[mask].copy()
-        run_id = np.concatenate([[0], np.cumsum(np.diff(lab) != 0)])
-        for seg in np.unique(run_id):
-            seg_mask = run_id == seg
-            if seg_mask.sum() >= min_len:
-                continue
-            nz = np.where(~seg_mask)[0]
-            if len(nz) == 0:
-                continue
-            before = nz[nz < np.where(seg_mask)[0][0]]
-            after = nz[nz > np.where(seg_mask)[0][-1]]
-            left = lab[before[-1]] if len(before) > 0 else None
-            right = lab[after[0]] if len(after) > 0 else None
-            if left is not None and right is not None and left == right:
-                lab[seg_mask] = left
-            elif left is not None:
-                lab[seg_mask] = left
-            elif right is not None:
-                lab[seg_mask] = right
-        result[mask] = lab
+    for sl in slices(gaps):
+        lab = labels[sl]
+        seg = runs(lab)
+        for i in range(1, len(seg) - 1):
+            a, b, _ = seg[i]
+            if (b - a <= max_points and seg[i - 1][2] == seg[i + 1][2]
+                    and seg[i - 1][1] - seg[i - 1][0] > max_points
+                    and seg[i + 1][1] - seg[i + 1][0] > max_points):
+                result[sl.start + a:sl.start + b] = seg[i - 1][2]
     return result
 
 
-def refine_boundaries(labels, gap_ids, feat):
-    X = feat[KEY_COLS].fillna(0).values.astype(np.float64)
-    K, W = REFINE_K, REFINE_W
-
-    def change_score(X, t, w):
-        if t < w or t + w > len(X):
-            return 0.0
-        return float(np.linalg.norm(X[t:t + w].mean(axis=0) - X[t - w:t].mean(axis=0)))
-
-    def refine_gap(labels_g, X_g):
-        n = len(labels_g)
-        transitions = np.where(np.diff(labels_g) != 0)[0] + 1
-        segments = []
-        start, cur = 0, labels_g[0]
-        for t in transitions:
-            segments.append([start, t, cur])
-            cur = labels_g[t]
-            start = t
-        segments.append([start, n, cur])
-
-        shifts = []
-        for t in transitions:
-            sc0 = change_score(X_g, t, W)
-            lo, hi = max(0, t - K), min(n, t + K + 1)
-            best_t, best_s = t, sc0
-            for cand in range(lo, hi):
-                s = change_score(X_g, cand, W)
-                if s > best_s:
-                    best_s, best_t = s, cand
-            if best_t == t or best_s < sc0 + REFINE_MIN_GAIN:
-                continue
-            if abs(best_t - t) > REFINE_MAX_SHIFT:
-                continue
-            prev_t = transitions[transitions < t]
-            next_t = transitions[transitions > t]
-            left_start = prev_t[-1] if len(prev_t) > 0 else 0
-            right_end = next_t[0] if len(next_t) > 0 else n
-            if (best_t - left_start) < REFINE_MIN_SEG or (right_end - best_t) < REFINE_MIN_SEG:
-                continue
-            shifts.append((t, best_t))
-
-        if not shifts:
-            return labels_g.copy()
-
-        new_segs = [s.copy() for s in segments]
-        for old_t, new_t in sorted(shifts, key=lambda x: -x[0]):
-            for i in range(len(new_segs) - 1):
-                if new_segs[i][1] == old_t:
-                    new_segs[i][1] = new_t
-                    new_segs[i + 1][0] = new_t
-                    break
-        for i in range(len(new_segs) - 1):
-            if new_segs[i][1] > new_segs[i + 1][0]:
-                return labels_g.copy()
-        refined = np.empty(n, dtype=labels_g.dtype)
-        for (s, e, lab) in new_segs:
-            refined[s:e] = lab
-        return refined
-
-    refined = labels.copy()
-    for gid in np.unique(gap_ids):
-        mask = gap_ids == gid
-        refined[mask] = refine_gap(labels[mask], X[mask])
-    return refined
+def map_labels(df, grid, labels):
+    original = with_gaps(df)
+    original["bin"] = original.Time.dt.floor("5s")
+    mapping = grid[["gap_id", "Time"]].rename(columns={"Time": "bin"}).copy()
+    mapping["class"] = labels + 1
+    out = original[["ID", "gap_id", "bin"]].merge(
+        mapping, on=["gap_id", "bin"], how="left", validate="many_to_one")
+    if out["class"].isna().any() or len(out) != len(df):
+        raise ValueError("Не удалось сопоставить метки всем исходным ID")
+    return out[["ID", "class"]].astype({"class": int}).sort_values("ID").reset_index(drop=True)
 
 
-def to_submission(orig_df, feat, final_labels):
-    feat_df = pd.DataFrame({
-        "Time": feat["Time"].values,
-        "gap_id": feat["gap_id"].values,
-        "class": final_labels + 1,
-    })
+def run_pipeline(df, seed=42):
+    grid = preprocess(df)
+    feat = features(grid)
+    qt = QuantileTransformer(output_distribution="uniform", n_quantiles=min(1000, len(feat)),
+                             subsample=min(100000, len(feat)), random_state=seed)
+    gaps = grid.gap_id.to_numpy()
+    with threadpool_limits(limits=2):
+        x = qt.fit_transform(feat).astype(np.float32)
+        raw = KMeans(n_clusters=N_CLUSTERS, n_init=20, max_iter=500,
+                     random_state=seed).fit_predict(x)
+    hmm = hmm_smooth(x, gaps, raw)
+    final = merge_short(hmm, gaps)
+    # Не подделываем отсутствующие классы: прекращаем выполнение с объяснением.
+    for name, lab in [("KMeans", raw), ("HMM", hmm), ("final", final)]:
+        if len(np.unique(lab)) != N_CLUSTERS:
+            raise ValueError(f"{name}: найдено {len(np.unique(lab))} классов вместо 9")
+    sub = map_labels(df, grid, final)
+    if sub["class"].nunique() != N_CLUSTERS:
+        raise ValueError("После возврата меток исходным ID осталось меньше 9 классов")
+    return grid, x, raw, hmm, final, sub
 
-    orig_df = orig_df.copy()
-    orig_df["orig_idx"] = np.arange(len(orig_df))
-    orig_df["gap_id"] = (orig_df["Time"].diff().dt.total_seconds() > 60).cumsum().fillna(0).astype(int)
 
-    parts = []
-    for gid in sorted(orig_df["gap_id"].unique()):
-        o = orig_df[orig_df["gap_id"] == gid][["orig_idx", "Time"]].sort_values("Time")
-        f = feat_df[feat_df["gap_id"] == gid][["Time", "class"]].sort_values("Time")
-        parts.append(pd.merge_asof(o, f, on="Time", direction="nearest"))
-    merged = pd.concat(parts).sort_values("orig_idx").reset_index(drop=True)
-    if merged["class"].isna().any():
-        merged["class"] = merged["class"].ffill().bfill()
+def metrics(grid, x, stages):
+    # Одна и та же воспроизводимая выборка для всех стадий.
+    rng = np.random.default_rng(42)
+    idx = rng.choice(len(x), min(5000, len(x)), replace=False)
+    rows = []
+    for name, labels in stages.items():
+        length = np.array([b-a for sl in slices(grid.gap_id.to_numpy())
+                           for a,b,_ in runs(labels[sl])])
+        with threadpool_limits(limits=2):
+            sil = silhouette_score(x[idx], labels[idx])
+        rows.append(dict(stage=name, silhouette=sil, segments=len(length),
+                         median_points=np.median(length), median_seconds=5*np.median(length),
+                         classes=len(np.unique(labels))))
+    return pd.DataFrame(rows)
 
-    sub = pd.DataFrame({
-        "ID": orig_df["ID"].values,
-        "class": merged["class"].astype(int).values,
-    })
-    return sub.sort_values("ID").reset_index(drop=True)
+
+def profiles(df, sub):
+    joined = with_gaps(df).merge(sub, on="ID", validate="one_to_one")
+    gr = joined.groupby("class")
+    med = gr[NUM_COLS].median()
+    med.insert(0, "share_rows_pct", 100*gr.size()/len(joined))
+    med.insert(0, "rows", gr.size())
+    return med
+
+
+def plot_results(grid, stages, folder):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    folder.mkdir(parents=True, exist_ok=True)
+    # Никакой линии через разрывы: каждый участок отрисовывается отдельно.
+    fig, ax = plt.subplots(len(stages), 1, figsize=(13, 6), sharex=True)
+    for a, (name, lab) in zip(ax, stages.items()):
+        for sl in slices(grid.gap_id.to_numpy()):
+            a.scatter(grid.Time.iloc[sl], lab[sl]+1, c=lab[sl], cmap="tab10",
+                      vmin=0, vmax=9, s=2, rasterized=True)
+        a.set_ylabel(name)
+        a.set_yticks(range(1,10))
+        a.grid(alpha=.15)
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(folder/"final_timeline.png", dpi=160)
+    plt.close(fig)
+    fig, ax = plt.subplots(figsize=(8, 4))
+    for name, lab in stages.items():
+        lengths = [5*(b-a) for sl in slices(grid.gap_id.to_numpy()) for a,b,_ in runs(lab[sl])]
+        ax.hist(lengths, bins=np.geomspace(5, max(10, max(lengths)), 35),
+                histtype="step", label=name, linewidth=1.6)
+    ax.set_xscale("log")
+    ax.set_xlabel("Segment length, seconds (log scale)")
+    ax.set_ylabel("Number of segments")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(folder/"seg_lengths.png", dpi=160)
+    plt.close(fig)
 
 
 def main():
-    print(f"[1/7] Загрузка: {INPUT_PATH}")
-    df = load_data(INPUT_PATH)
-    print(f"      строк: {len(df)}, диапазон: {df['Time'].min()} — {df['Time'].max()}")
-
-    print("[2/7] Препроцессинг + feature engineering")
-    feat = preprocess_and_features(df)
-    print(f"      форма: {feat.shape}")
-
-    print("[3/7] Определение признаков для кластеризации")
-    cols_cont = get_cols_cont(feat)
-    print(f"      признаков: {len(cols_cont)}")
-
-    print("[4/7] QuantileTransformer + KMeans")
-    raw_labels = cluster(feat, cols_cont)
-    print(f"      размеры: {pd.Series(raw_labels).value_counts().sort_index().to_dict()}")
-
-    print("[5/7] HMM-сглаживание")
-    gap_ids = feat["gap_id"].values
-    smoothed = hmm_smooth(feat, gap_ids, raw_labels)
-    print(f"      изменено точек: {(smoothed != raw_labels).sum()}")
-
-    print("[6/7] Merge коротких сегментов + boundary refinement")
-    merged = merge_short(smoothed, gap_ids, MERGE_MIN_SEG)
-    refined = refine_boundaries(merged, gap_ids, feat)
-    print(f"      сдвинуто границ: {(np.diff(refined) != 0).sum() - (np.diff(merged) != 0).sum()}")
-
-    print("[7/7] Сохранение submission")
-    sub = to_submission(df, feat, refined)
-    sub.to_csv(OUTPUT_PATH, index=False)
-    print(f"      сохранено: {OUTPUT_PATH} ({len(sub)} строк)")
-    print("      распределение классов:")
-    print(sub["class"].value_counts().sort_index().to_string())
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("input", nargs="?", default="hakhathon_data.csv")
+    p.add_argument("output", nargs="?", default="submission.csv")
+    p.add_argument("--out-dir", type=Path, default=Path("results"))
+    p.add_argument("--seed", type=int, default=42)
+    args = p.parse_args()
+    df = load_data(args.input)
+    grid, x, raw, hmm, final, sub = run_pipeline(df, args.seed)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    sub.to_csv(args.output, index=False)
+    stages = {"KMeans": raw, "HMM": hmm, "final": final}
+    m = metrics(grid, x, stages)
+    m.to_csv(args.out_dir/"final_metrics.csv", index=False)
+    profiles(df, sub).to_csv(args.out_dir/"cluster_profiles.csv")
+    plot_results(grid, stages, args.out_dir)
+    print(f"{len(df)} исходных строк; {len(grid)} точек сетки; {len(slices(grid.gap_id.to_numpy()))} участков")
+    print(f"{x.shape[1]} признаков; {len(sub)} меток; {sub['class'].nunique()} классов")
+    print(m.to_string(index=False))
 
 
 if __name__ == "__main__":
